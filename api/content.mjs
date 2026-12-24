@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 
 // \0rolldown/runtime.js
 var __create$1 = Object.create;
@@ -5768,6 +5768,39 @@ async function get(urlOrPathname, options) {
 		}
 	};
 }
+async function list(options) {
+	var _a;
+	const searchParams = new URLSearchParams();
+	if (options == null ? void 0 : options.limit) searchParams.set("limit", options.limit.toString());
+	if (options == null ? void 0 : options.prefix) searchParams.set("prefix", options.prefix);
+	if (options == null ? void 0 : options.cursor) searchParams.set("cursor", options.cursor);
+	if (options == null ? void 0 : options.mode) searchParams.set("mode", options.mode);
+	const response = await requestApi(`?${searchParams.toString()}`, {
+		method: "GET",
+		signal: options == null ? void 0 : options.abortSignal
+	}, options);
+	if ((options == null ? void 0 : options.mode) === "folded") return {
+		folders: (_a = response.folders) != null ? _a : [],
+		cursor: response.cursor,
+		hasMore: response.hasMore,
+		blobs: response.blobs.map(mapBlobResult)
+	};
+	return {
+		cursor: response.cursor,
+		hasMore: response.hasMore,
+		blobs: response.blobs.map(mapBlobResult)
+	};
+}
+function mapBlobResult(blobResult) {
+	return {
+		url: blobResult.url,
+		downloadUrl: blobResult.downloadUrl,
+		pathname: blobResult.pathname,
+		size: blobResult.size,
+		uploadedAt: new Date(blobResult.uploadedAt),
+		etag: blobResult.etag
+	};
+}
 var put = createPutMethod({ allowedOptions: [
 	"cacheControlMaxAge",
 	"addRandomSuffix",
@@ -5806,16 +5839,22 @@ var completeMultipartUpload = createCompleteMultipartUploadMethod({ allowedOptio
 ] });
 
 // server/store.mjs
-const PRINT = {
-	edit: "c85e144fa37f731f8bb9341ea56ae5ac3fd4c9b5f53fdbdd9462deda121e1b36",
-	view: "bd851b0a9eca2decdb7f6e39979b49129df7a507894b70ff55ae6890044a3aa7"
-};
-const same = (key, print) => {
-	const a = createHash("sha256").update(key ?? "").digest(), b = Buffer.from(print, "hex");
-	return a.length === b.length && timingSafeEqual(a, b);
-};
-const mayEdit = (req) => same(req.headers.get("x-key"), PRINT.edit);
-const mayView = (req) => same(req.headers.get("x-key"), PRINT.view) || mayEdit(req);
+const sha = (s, as) => createHash("sha256").update(s).digest(as);
+const KEY = /^[\w-]{20,64}$/;
+const folder = (view) => sha(view, "hex").slice(0, 32);
+/** Who is asking: { id, edit } for a complete link, or null. */
+function who(req) {
+	const e = req.headers.get("x-edit") ?? "", v = req.headers.get("x-view") ?? "";
+	if (KEY.test(e)) return {
+		id: folder(sha(`view:${e}`, "base64url").slice(0, 27)),
+		edit: true
+	};
+	return KEY.test(v) ? {
+		id: folder(v),
+		edit: false
+	} : null;
+}
+const FIRST = "bd851b0a9eca2decdb7f6e39979b4912";
 const ID = /^[a-f0-9]{32}$/;
 const say = (status, body) => Response.json(body, {
 	status,
@@ -5836,15 +5875,50 @@ const write = (path, body, contentType) => put(path, body, {
 	allowOverwrite: true,
 	contentType
 });
-const read = (path, fresh) => get(path, {
-	access: "private",
-	...fresh ? { useCache: false } : {}
-});
-const remove = (paths) => del(paths);
-const partPath = (id, n) => `media/${id}/${n}`;
-async function readContent() {
-	const r = await read("content.json", true);
-	return r?.statusCode === 200 ? JSON.parse(await new Response(r.stream).text()) : null;
+const read = async (path, fresh) => {
+	const r = await get(path, {
+		access: "private",
+		...fresh ? { useCache: false } : {}
+	});
+	return r?.statusCode === 200 ? r : null;
+};
+const remove = async (paths) => {
+	for (let i = 0; i < paths.length; i += 100) await del(paths.slice(i, i + 100));
+};
+async function all(prefix) {
+	const out = [];
+	let cursor;
+	do {
+		const r = await list({
+			prefix,
+			cursor,
+			limit: 1e3
+		});
+		out.push(...r.blobs);
+		cursor = r.hasMore ? r.cursor : void 0;
+	} while (cursor);
+	return out;
+}
+const wordsPath = (p) => `p/${p}/content.json`;
+const mediaOf = (p) => all(`p/${p}/m/`);
+async function readContent(p) {
+	const r = await read(wordsPath(p), true) ?? (p === FIRST ? await read("content.json", true) : null);
+	return r ? JSON.parse(await new Response(r.stream).text()) : null;
+}
+async function removeAll(p) {
+	const old = p === FIRST ? [...await all("content.json"), ...await all("media/")] : [], paths = [...await all(`p/${p}/`), ...old].map((b) => b.pathname);
+	if (paths.length) await remove(paths);
+}
+/** Keeps one visitor, or a flood of them, from filling the storage. Holds only a daily scrambled form of the address, dropped the next day. */
+const EACH = 10;
+const TOTAL = 60;
+async function mayCreate(req, p) {
+	const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), ip = req.headers.get("x-real-ip") ?? "", from = sha(`${process.env.BLOB_READ_WRITE_TOKEN ?? process.env.BLOB_STORE_ID ?? ""}:${day}:${ip}`, "hex").slice(0, 24);
+	const marks = (await all("limit/")).map((b) => b.pathname), today = marks.filter((m) => m.startsWith(`limit/${day}/`)), old = marks.filter((m) => !m.startsWith(`limit/${day}/`));
+	if (old.length) await remove(old).catch(() => {});
+	if (today.length >= TOTAL || today.filter((m) => m.startsWith(`limit/${day}/${from}/`)).length >= EACH) return false;
+	await write(`limit/${day}/${from}/${p}`, "1", "text/plain");
+	return true;
 }
 
 // server/content.mjs
@@ -5872,35 +5946,54 @@ function clean(c) {
 		song
 	};
 }
-const files = (c) => c ? [...c.memories.filter((m) => m.photo).map((m) => partPath(m.photo, 0)), ...c.song ? Array.from({ length: c.song.parts }, (_, i) => partPath(c.song.id, i)) : []] : [];
+/** Photos and songs that the words no longer mention. Very new ones stay, because they may still be on their way into the words. */
+async function sweep(p, c) {
+	const used = /* @__PURE__ */ new Set([...c.memories.map((m) => m.photo), c.song?.id]), gone = (await mediaOf(p)).filter((b) => !used.has(b.pathname.split("/")[3]) && Date.now() - new Date(b.uploadedAt) > 6e5).map((b) => b.pathname);
+	if (gone.length) await remove(gone);
+}
 const GET = guard(async (req) => {
-	if (!mayView(req)) return say(403, { error: "key" });
-	const now = await readContent();
+	const w = who(req);
+	if (!w) return say(403, { error: "key" });
+	const now = await readContent(w.id);
 	return say(200, {
+		id: w.id,
 		content: now?.content ?? null,
 		rev: now?.rev ?? 0
 	});
 });
 const PUT = guard(async (req) => {
-	if (!mayEdit(req)) return say(403, { error: "key" });
-	const body = await req.json().catch(() => null);
+	const w = who(req);
+	if (!w?.edit) return say(403, { error: "key" });
+	const raw = await req.text();
+	if (raw.length > 6e4) return say(413, { error: "size" });
+	let body;
+	try {
+		body = JSON.parse(raw);
+	} catch {}
 	if (!body?.content) return say(400, { error: "empty" });
-	const before = await readContent(), rev = before?.rev ?? 0;
+	const before = await readContent(w.id), rev = before?.rev ?? 0;
 	if (body.rev !== rev) return say(409, {
 		error: "changed",
 		rev
 	});
+	if (!before && !await mayCreate(req, w.id)) return say(429, { error: "busy" });
 	const content = clean(body.content);
-	await write("content.json", JSON.stringify({
+	await write(wordsPath(w.id), JSON.stringify({
 		rev: rev + 1,
 		content
 	}), "application/json");
-	const still = new Set(files(content)), gone = files(before?.content).filter((p) => !still.has(p));
-	if (gone.length) await remove(gone).catch(() => {});
+	await sweep(w.id, content).catch(() => {});
 	return say(200, {
+		id: w.id,
 		rev: rev + 1,
 		content
 	});
 });
+const DELETE = guard(async (req) => {
+	const w = who(req);
+	if (!w?.edit) return say(403, { error: "key" });
+	await removeAll(w.id);
+	return say(200, {});
+});
 
-export { GET, PUT };
+export { DELETE, GET, PUT };

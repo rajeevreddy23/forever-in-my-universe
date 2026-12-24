@@ -21,6 +21,15 @@
           "value": "public, max-age=31536000, immutable"
         }
       ]
+    },
+    {
+      "source": "/(models|tex|intro|fonts|places)/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=86400, stale-while-revalidate=2592000"
+        }
+      ]
     }
   ],
   "cleanUrls": true,
@@ -28,5 +37,12 @@
     "api/*.mjs": {
       "maxDuration": 30
     }
-  }
+  },
+  "redirects": [
+    {
+      "source": "/create",
+      "destination": "/edit#new",
+      "permanent": false
+    }
+  ]
 }

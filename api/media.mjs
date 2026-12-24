@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 // \0rolldown/runtime.js
 var __create$1 = Object.create;
@@ -5756,6 +5756,39 @@ async function get(urlOrPathname, options) {
 		}
 	};
 }
+async function list(options) {
+	var _a;
+	const searchParams = new URLSearchParams();
+	if (options == null ? void 0 : options.limit) searchParams.set("limit", options.limit.toString());
+	if (options == null ? void 0 : options.prefix) searchParams.set("prefix", options.prefix);
+	if (options == null ? void 0 : options.cursor) searchParams.set("cursor", options.cursor);
+	if (options == null ? void 0 : options.mode) searchParams.set("mode", options.mode);
+	const response = await requestApi(`?${searchParams.toString()}`, {
+		method: "GET",
+		signal: options == null ? void 0 : options.abortSignal
+	}, options);
+	if ((options == null ? void 0 : options.mode) === "folded") return {
+		folders: (_a = response.folders) != null ? _a : [],
+		cursor: response.cursor,
+		hasMore: response.hasMore,
+		blobs: response.blobs.map(mapBlobResult)
+	};
+	return {
+		cursor: response.cursor,
+		hasMore: response.hasMore,
+		blobs: response.blobs.map(mapBlobResult)
+	};
+}
+function mapBlobResult(blobResult) {
+	return {
+		url: blobResult.url,
+		downloadUrl: blobResult.downloadUrl,
+		pathname: blobResult.pathname,
+		size: blobResult.size,
+		uploadedAt: new Date(blobResult.uploadedAt),
+		etag: blobResult.etag
+	};
+}
 var put = createPutMethod({ allowedOptions: [
 	"cacheControlMaxAge",
 	"addRandomSuffix",
@@ -5794,15 +5827,22 @@ var completeMultipartUpload = createCompleteMultipartUploadMethod({ allowedOptio
 ] });
 
 // server/store.mjs
-const PRINT = {
-	edit: "c85e144fa37f731f8bb9341ea56ae5ac3fd4c9b5f53fdbdd9462deda121e1b36",
-	view: "bd851b0a9eca2decdb7f6e39979b49129df7a507894b70ff55ae6890044a3aa7"
-};
-const same = (key, print) => {
-	const a = createHash("sha256").update(key ?? "").digest(), b = Buffer.from(print, "hex");
-	return a.length === b.length && timingSafeEqual(a, b);
-};
-const mayEdit = (req) => same(req.headers.get("x-key"), PRINT.edit);
+const sha = (s, as) => createHash("sha256").update(s).digest(as);
+const KEY = /^[\w-]{20,64}$/;
+const folder = (view) => sha(view, "hex").slice(0, 32);
+/** Who is asking: { id, edit } for a complete link, or null. */
+function who(req) {
+	const e = req.headers.get("x-edit") ?? "", v = req.headers.get("x-view") ?? "";
+	if (KEY.test(e)) return {
+		id: folder(sha(`view:${e}`, "base64url").slice(0, 27)),
+		edit: true
+	};
+	return KEY.test(v) ? {
+		id: folder(v),
+		edit: false
+	} : null;
+}
+const FIRST = "bd851b0a9eca2decdb7f6e39979b4912";
 const ID = /^[a-f0-9]{32}$/;
 const say = (status, body) => Response.json(body, {
 	status,
@@ -5823,20 +5863,46 @@ const write = (path, body, contentType) => put(path, body, {
 	allowOverwrite: true,
 	contentType
 });
-const read = (path, fresh) => get(path, {
-	access: "private",
-	...fresh ? { useCache: false } : {}
-});
-const partPath = (id, n) => `media/${id}/${n}`;
+const read = async (path, fresh) => {
+	const r = await get(path, {
+		access: "private",
+		...fresh ? { useCache: false } : {}
+	});
+	return r?.statusCode === 200 ? r : null;
+};
+async function all(prefix) {
+	const out = [];
+	let cursor;
+	do {
+		const r = await list({
+			prefix,
+			cursor,
+			limit: 1e3
+		});
+		out.push(...r.blobs);
+		cursor = r.hasMore ? r.cursor : void 0;
+	} while (cursor);
+	return out;
+}
+const wordsPath = (p) => `p/${p}/content.json`;
+const partPath = (p, id, n) => `p/${p}/m/${id}/${n}`;
+const mediaOf = (p) => all(`p/${p}/m/`);
+const readPart = async (p, id, n) => await read(partPath(p, id, n)) ?? (p === FIRST ? read(`media/${id}/${n}`) : null);
+async function readContent(p) {
+	const r = await read(wordsPath(p), true) ?? (p === FIRST ? await read("content.json", true) : null);
+	return r ? JSON.parse(await new Response(r.stream).text()) : null;
+}
 
 // server/media.mjs
 const KINDS = /^(image\/(jpeg|png|webp)|audio\/[\w.+-]+)$/;
 const MAX = 4e6;
+const FILES = 40;
+const ROOM = 45e6;
 const GET = guard(async (req) => {
-	const q = new URL(req.url).searchParams, id = q.get("id") ?? "", part = q.get("part") ?? "0";
-	if (!ID.test(id) || !/^[0-5]$/.test(part)) return say(404, { error: "none" });
-	const r = await read(partPath(id, part));
-	if (r?.statusCode !== 200) return say(404, { error: "none" });
+	const q = new URL(req.url).searchParams, p = q.get("p") ?? "", id = q.get("id") ?? "", part = q.get("part") ?? "0";
+	if (!ID.test(p) || !ID.test(id) || !/^[0-5]$/.test(part)) return say(404, { error: "none" });
+	const r = await readPart(p, id, part);
+	if (!r) return say(404, { error: "none" });
 	return new Response(r.stream, { headers: {
 		"Content-Type": KINDS.test(r.blob.contentType) ? r.blob.contentType : "application/octet-stream",
 		"X-Content-Type-Options": "nosniff",
@@ -5845,12 +5911,16 @@ const GET = guard(async (req) => {
 	} });
 });
 const POST = guard(async (req) => {
-	if (!mayEdit(req)) return say(403, { error: "key" });
+	const w = who(req);
+	if (!w?.edit) return say(403, { error: "key" });
 	const type = req.headers.get("content-type") ?? "", q = new URL(req.url).searchParams, part = q.get("part") ?? "0", id = q.get("id") || randomBytes(16).toString("hex");
 	if (!KINDS.test(type) || !ID.test(id) || !/^[0-5]$/.test(part)) return say(400, { error: "kind" });
 	const body = Buffer.from(await req.arrayBuffer());
 	if (!body.length || body.length > MAX) return say(413, { error: "size" });
-	await write(partPath(id, part), body, type);
+	const [words, here] = await Promise.all([readContent(w.id), mediaOf(w.id)]);
+	if (!words) return say(409, { error: "first" });
+	if (here.length >= FILES || here.reduce((n, b) => n + b.size, body.length) > ROOM) return say(413, { error: "full" });
+	await write(partPath(w.id, id, part), body, type);
 	return say(200, { id });
 });
 
